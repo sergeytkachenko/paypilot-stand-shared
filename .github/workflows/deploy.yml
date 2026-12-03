@@ -19,8 +19,84 @@ jobs:
     runs-on: ubuntu-latest
     environment: default
     timeout-minutes: 30
+    env:
+      JENKINS_URL: http://127.0.0.1:18080
     steps:
       - uses: actions/checkout@v5
+
+      - name: Open the k3s tunnel and forward Jenkins
+        env:
+          CLOUDFLARED_VERSION: 2026.7.2
+          CLOUDFLARED_SHA256: ec905ea7b7e327ff8abdde8cb64697a2152de74dbcdbf6aec9db8364eb3886cd
+          TUNNEL_SERVICE_HOSTNAME: k8s.xmesh.pl
+          TUNNEL_SERVICE_URL: 127.0.0.1:16443
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.K3S_TUNNEL_TOKEN_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.K3S_TUNNEL_TOKEN_SECRET }}
+          FORWARDER_KUBECONFIG: ${{ secrets.K3S_FORWARDER_KUBECONFIG }}
+        run: |
+          set -euo pipefail
+          missing=""
+          [ -n "$TUNNEL_SERVICE_TOKEN_ID" ] || missing="$missing K3S_TUNNEL_TOKEN_ID"
+          [ -n "$TUNNEL_SERVICE_TOKEN_SECRET" ] || missing="$missing K3S_TUNNEL_TOKEN_SECRET"
+          [ -n "$FORWARDER_KUBECONFIG" ] || missing="$missing K3S_FORWARDER_KUBECONFIG"
+          if [ -n "$missing" ]; then
+            echo "::error title=No tunnel credentials::These repository secrets are not set:$missing. Jenkins is reached only through the k3s tunnel."
+            exit 1
+          fi
+          command -v kubectl > /dev/null || { echo "::error::kubectl is not on this runner"; exit 1; }
+
+          cloudflared="$RUNNER_TEMP/cloudflared"
+          curl -sSfL --retry 3 --output "$cloudflared" \
+            "https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSION/cloudflared-linux-amd64"
+          echo "$CLOUDFLARED_SHA256  $cloudflared" | sha256sum --check --quiet -
+          chmod 0755 "$cloudflared"
+
+          kubeconfig="$RUNNER_TEMP/jenkins-forwarder.kubeconfig"
+          (umask 077 && printf '%s\n' "$FORWARDER_KUBECONFIG" > "$kubeconfig")
+
+          cat > "$RUNNER_TEMP/jenkins-forward" << 'EOF'
+          while :; do
+            kubectl -n jenkins port-forward pod/jenkins-0 18080:8080 --address 127.0.0.1 &
+            forward=$!
+            sleep 5
+            misses=0
+            while kill -0 "$forward" 2> /dev/null && [ "$misses" -lt 3 ]; do
+              if curl -sf -o /dev/null -m 10 http://127.0.0.1:18080/login; then
+                misses=0
+              else
+                misses=$((misses + 1))
+              fi
+              sleep 20
+            done
+            kill "$forward" 2> /dev/null
+            wait "$forward" 2> /dev/null
+            sleep 2
+          done
+          EOF
+
+          cat > "$RUNNER_TEMP/k3s-tunnel" << EOF
+          while :; do
+            "$cloudflared" access tcp
+            sleep 2
+          done
+          EOF
+
+          env -u FORWARDER_KUBECONFIG \
+            nohup sh "$RUNNER_TEMP/k3s-tunnel" > "$RUNNER_TEMP/k3s-tunnel.log" 2>&1 &
+          env -u FORWARDER_KUBECONFIG -u TUNNEL_SERVICE_TOKEN_ID -u TUNNEL_SERVICE_TOKEN_SECRET \
+            KUBECONFIG="$kubeconfig" \
+            nohup sh "$RUNNER_TEMP/jenkins-forward" > "$RUNNER_TEMP/jenkins-forward.log" 2>&1 &
+
+          for _ in $(seq 1 45); do
+            if [ "$(curl -s -o /dev/null -m 5 -w '%{http_code}' http://127.0.0.1:18080/login || true)" = 200 ]; then
+              echo "Jenkins answers on $JENKINS_URL through the k3s tunnel"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error title=No tunnel to Jenkins::Jenkins did not answer on $JENKINS_URL within 90 seconds"
+          tail -n 20 "$RUNNER_TEMP/k3s-tunnel.log" "$RUNNER_TEMP/jenkins-forward.log"
+          exit 1
 
       - name: Load Jenkins credentials from 1Password
         uses: 1password/load-secrets-action@v2
@@ -28,7 +104,6 @@ jobs:
           export-env: true
         env:
           OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
-          JENKINS_URL: op://k3s-infrastructure/jenkins-admin/website
           JENKINS_USER: op://k3s-infrastructure/jenkins-admin/username
           JENKINS_TOKEN: op://k3s-infrastructure/jenkins-admin/token
 

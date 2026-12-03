@@ -8,12 +8,17 @@ Creates or updates the Jenkins pipeline job that builds and deploys a service.
 
     ./scripts/jenkins-job.sh <job-name> <owner/repo>
 
+The job is created in the Jenkins folder FOLDER (default admin), whose
+credential store holds github-credentials.
+
 The job checks out main from https://github.com/<owner/repo>.git with the
 github-credentials credential and runs the Jenkinsfile at the repository root.
 It has no trigger of its own: .github/workflows/deploy.yml starts it.
 
-Reads the Jenkins address, user and API token from op://<vault>/jenkins-admin
-(vault k3s-infrastructure unless VAULT= is set). JENKINS_URL= overrides the address.
+Reads the Jenkins user and API token from op://<vault>/jenkins-admin (vault
+k3s-infrastructure unless VAULT= is set). Jenkins answers on http://127.0.0.1:18080,
+the port-forward through the k3s tunnel (hetzner_k3s ADR 0034); JENKINS_URL=
+overrides the address.
 TEXT
 }
 
@@ -39,10 +44,10 @@ for tool in op curl; do
     command -v "${tool}" >/dev/null 2>&1 || { echo "missing: ${tool}"; exit 1; }
 done
 
-if [ -z "${JENKINS_URL:-}" ]; then
-    JENKINS_URL=$(op read "op://${VAULT}/jenkins-admin/website")
-fi
+JENKINS_URL="${JENKINS_URL:-http://127.0.0.1:18080}"
 JENKINS_URL="${JENKINS_URL%/}"
+FOLDER="${FOLDER:-admin}"
+JOBS_URL="${JENKINS_URL}/job/${FOLDER}"
 jenkins_user=$(op read "op://${VAULT}/jenkins-admin/username")
 jenkins_token=$(op read "op://${VAULT}/jenkins-admin/token")
 
@@ -97,11 +102,11 @@ cat > "${config}" <<XML
 </flow-definition>
 XML
 
-if [ "$(status_of "${JENKINS_URL}/job/${JOB}/api/json")" = "200" ]; then
-    target="${JENKINS_URL}/job/${JOB}/config.xml"
+if [ "$(status_of "${JOBS_URL}/job/${JOB}/api/json")" = "200" ]; then
+    target="${JOBS_URL}/job/${JOB}/config.xml"
     verb="updated"
 else
-    target="${JENKINS_URL}/createItem?name=${JOB}"
+    target="${JOBS_URL}/createItem?name=${JOB}"
     verb="created"
 fi
 
@@ -115,9 +120,9 @@ if [ "${code}" != "200" ]; then
     exit 1
 fi
 
-if [ "$(status_of "${JENKINS_URL}/job/${JOB}/api/json")" != "200" ]; then
-    echo "Jenkins accepted the job but ${JENKINS_URL}/job/${JOB}/ does not answer"
+if [ "$(status_of "${JOBS_URL}/job/${JOB}/api/json")" != "200" ]; then
+    echo "Jenkins accepted the job but ${JOBS_URL}/job/${JOB}/ does not answer"
     exit 1
 fi
 
-echo "${verb} ${JENKINS_URL}/job/${JOB}/"
+echo "${verb} ${JOBS_URL}/job/${JOB}/"
